@@ -40,6 +40,10 @@ const roomKey = ref('')
 // True while the client is trying to reconnect after losing the connection.
 const reconnecting = ref(false)
 const error = ref('')
+// How long an error stays on screen: long enough to read it, short enough
+// not to linger once the problem is gone.
+const ERROR_TIMEOUT_MS = 5000
+let errorTimer: ReturnType<typeof setTimeout> | null = null
 const orientation = ref<Orientation>('horizontal')
 const selectedKind = ref<ShipKind | null>(null)
 
@@ -123,9 +127,30 @@ function unlockAudio(): void {
   window.removeEventListener('keydown', unlockAudio)
 }
 
+/** showError displays an error and hides it after a few seconds. A fresh
+ * error restarts the countdown. State snapshots never clear it: at twenty
+ * a second they would erase any message before it can be read. */
+function showError(message: string): void {
+  error.value = message
+  if (errorTimer) clearTimeout(errorTimer)
+  errorTimer = setTimeout(() => {
+    error.value = ''
+    errorTimer = null
+  }, ERROR_TIMEOUT_MS)
+}
+
+/** clearError hides the current error right away. */
+function clearError(): void {
+  error.value = ''
+  if (errorTimer) {
+    clearTimeout(errorTimer)
+    errorTimer = null
+  }
+}
+
 /** createRoom asks the server for a new room. */
 function createRoom(): void {
-  error.value = ''
+  clearError()
   client.createRoom(playerName.value.trim() || undefined)
 }
 
@@ -135,14 +160,14 @@ function joinRoom(): void {
   const code = roomCodeInput.value.trim()
   const key = roomKeyInput.value.trim()
   if (!isValidRoomCode(code)) {
-    error.value = 'El código de sala debe tener seis dígitos.'
+    showError('El código de sala debe tener seis dígitos.')
     return
   }
   if (!isValidRoomKey(key)) {
-    error.value = 'La clave de sala no es válida. Abre el enlace de invitación.'
+    showError('La clave de sala no es válida. Abre el enlace de invitación.')
     return
   }
-  error.value = ''
+  clearError()
   // The key is kept so the player can share the invite link again.
   roomKey.value = key
   client.joinRoom(playerName.value.trim() || undefined, code, key)
@@ -150,6 +175,7 @@ function joinRoom(): void {
 
 /** leaveRoom returns to the lobby. */
 function leaveRoom(): void {
+  clearError()
   client.leaveRoom()
   snapshot.value = null
   playerId.value = ''
@@ -171,25 +197,55 @@ const inviteLink = computed(() =>
     : '',
 )
 
+/** copyText writes text to the clipboard. The Clipboard API only exists
+ * in secure contexts (HTTPS or localhost): on a plain-HTTP LAN address it
+ * is undefined, and the write can still be denied anywhere else. The
+ * legacy execCommand path covers those cases. */
+async function copyText(text: string): Promise<boolean> {
+  if (navigator.clipboard) {
+    try {
+      await navigator.clipboard.writeText(text)
+      return true
+    } catch {
+      // Fall through to the legacy path below.
+    }
+  }
+
+  const textarea = document.createElement('textarea')
+  textarea.value = text
+  textarea.setAttribute('readonly', '')
+  textarea.style.position = 'fixed'
+  textarea.style.opacity = '0'
+  document.body.appendChild(textarea)
+  try {
+    textarea.select()
+    return document.execCommand('copy')
+  } catch {
+    return false
+  } finally {
+    textarea.remove()
+  }
+}
+
 /** copyInvite copies the invite link to the clipboard. */
 async function copyInvite(): Promise<void> {
-  try {
-    await navigator.clipboard.writeText(inviteLink.value)
-  } catch {
-    error.value = 'No se pudo copiar. Copia el enlace a mano.'
+  if (inviteLink.value && (await copyText(inviteLink.value))) {
+    clearError()
+    return
   }
+  showError('No se pudo copiar. Copia el enlace a mano.')
 }
 
 function placeShip(x: number, y: number): void {
   const kind = selectedKind.value
   if (!kind) {
-    error.value = 'Elige un barco de la flota antes de colocarlo.'
+    showError('Elige un barco de la flota antes de colocarlo.')
     return
   }
   // A ship that is already on the board must not be placed again: the server
   // would answer "el portaaviones ya fue colocado".
   if (placedKinds.value.has(kind)) {
-    error.value = 'Ese barco ya está colocado. Elige otro.'
+    showError('Ese barco ya está colocado. Elige otro.')
     return
   }
   client.place(kind, x, y, orientation.value)
@@ -272,10 +328,11 @@ onMounted(() => {
   })
   client.onState((state) => {
     snapshot.value = state
-    error.value = ''
+    // The state arrives 20 times a second: it must not clear the error,
+    // or any message would vanish before it can be read.
   })
   client.onError((message) => {
-    error.value = message
+    showError(message)
   })
   client.onClose(() => {
     // The client reconnects on its own: the match is kept for a while.
@@ -287,6 +344,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  clearError()
   window.removeEventListener('keydown', onKeydown)
   window.removeEventListener('pointerdown', unlockAudio)
   window.removeEventListener('keydown', unlockAudio)
@@ -367,7 +425,7 @@ onBeforeUnmount(() => {
         <span v-if="!roomKey" class="app__room-hint">
           Comparte el enlace para que tu rival entre.
         </span>
-        <button class="app__button app__button--ghost" type="button" @click="copyInvite">
+        <button class="app__button app__button--ghost" type="button" data-copy @click="copyInvite">
           Copiar enlace
         </button>
         <button class="app__button app__button--ghost" type="button" data-leave @click="leaveRoom">
@@ -422,7 +480,7 @@ onBeforeUnmount(() => {
         <span v-if="!roomKey" class="app__room-hint">
           Comparte el enlace para que tu rival entre.
         </span>
-        <button class="app__button app__button--ghost" type="button" @click="copyInvite">
+        <button class="app__button app__button--ghost" type="button" data-copy @click="copyInvite">
           Copiar enlace
         </button>
         <button class="app__button app__button--ghost" type="button" data-leave @click="leaveRoom">

@@ -130,6 +130,9 @@ describe('App', () => {
     h.errorCallbacks.length = 0
     h.closeCallbacks.length = 0
     h.sent.length = 0
+    // jsdom has no clipboard: each test that needs one defines its own.
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined })
+    delete (document as unknown as Record<string, unknown>).execCommand
   })
 
   it('shows the connection screen first', () => {
@@ -246,6 +249,106 @@ describe('App', () => {
     h.errorCallbacks.forEach((cb) => cb('no se puede entrar'))
     await flushPromises()
     expect(wrapper.find('[data-error]').text()).toContain('no se puede entrar')
+  })
+
+  it('keeps the copy error visible when the next state arrives', async () => {
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: vi.fn().mockRejectedValue(new Error('denied')) },
+    })
+    const wrapper = mountApp()
+    h.welcomeCallbacks.forEach((cb) => cb('p1', '123456', 'a'.repeat(32)))
+    h.stateCallbacks.forEach((cb) => cb(snapshot()))
+    await flushPromises()
+
+    const copyButton = wrapper
+      .findAll('button')
+      .find((button) => button.text().includes('Copiar enlace'))
+    expect(copyButton).toBeDefined()
+    await copyButton!.trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-error]').text()).toContain('No se pudo copiar')
+
+    // The server broadcasts a fresh snapshot 20 times a second: the next
+    // one must not wipe the error before it can be read.
+    h.stateCallbacks.forEach((cb) => cb(snapshot()))
+    await flushPromises()
+    expect(wrapper.find('[data-error]').text()).toContain('No se pudo copiar')
+  })
+
+  it('keeps a server error across states and hides it after a few seconds', async () => {
+    vi.useFakeTimers()
+    try {
+      const wrapper = mountApp()
+      h.errorCallbacks.forEach((cb) => cb('no se puede entrar'))
+      await wrapper.vm.$nextTick()
+      expect(wrapper.find('[data-error]').text()).toContain('no se puede entrar')
+
+      // A fresh snapshot must not wipe it either.
+      h.stateCallbacks.forEach((cb) => cb(snapshot()))
+      await wrapper.vm.$nextTick()
+      expect(wrapper.find('[data-error]').text()).toContain('no se puede entrar')
+
+      vi.advanceTimersByTime(6000)
+      await wrapper.vm.$nextTick()
+      expect(wrapper.find('[data-error]').exists()).toBe(false)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('copies the invite link with the legacy fallback when there is no clipboard API', async () => {
+    // No navigator.clipboard: an insecure origin such as the LAN IP over
+    // plain HTTP, where the Clipboard API does not exist.
+    let copiedText = ''
+    const execCommand = vi.fn(() => {
+      copiedText = document.querySelector('textarea')?.value ?? ''
+      return true
+    })
+    Object.defineProperty(document, 'execCommand', { configurable: true, value: execCommand })
+
+    const wrapper = mountApp()
+    h.welcomeCallbacks.forEach((cb) => cb('p1', '123456', 'a'.repeat(32)))
+    h.stateCallbacks.forEach((cb) => cb(snapshot()))
+    await flushPromises()
+
+    const copyButton = wrapper
+      .findAll('button')
+      .find((button) => button.text().includes('Copiar enlace'))
+    await copyButton!.trigger('click')
+    await flushPromises()
+
+    expect(execCommand).toHaveBeenCalledWith('copy')
+    expect(copiedText).toContain('room=123456')
+    expect(copiedText).toContain(`key=${'a'.repeat(32)}`)
+    expect(wrapper.find('[data-error]').exists()).toBe(false)
+  })
+
+  it('copies the invite link with the clipboard API when it is available', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    })
+    const execCommand = vi.fn(() => true)
+    Object.defineProperty(document, 'execCommand', { configurable: true, value: execCommand })
+
+    const wrapper = mountApp()
+    h.welcomeCallbacks.forEach((cb) => cb('p1', '123456', 'a'.repeat(32)))
+    h.stateCallbacks.forEach((cb) => cb(snapshot()))
+    await flushPromises()
+
+    const copyButton = wrapper
+      .findAll('button')
+      .find((button) => button.text().includes('Copiar enlace'))
+    await copyButton!.trigger('click')
+    await flushPromises()
+
+    expect(writeText).toHaveBeenCalledTimes(1)
+    expect(writeText.mock.calls[0][0]).toContain('room=123456')
+    expect(writeText.mock.calls[0][0]).toContain(`key=${'a'.repeat(32)}`)
+    expect(execCommand).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-error]').exists()).toBe(false)
   })
 
   it('renders both boards and the fleet panel during setup', async () => {
