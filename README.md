@@ -196,29 +196,86 @@ Borrar solo `package-lock.json` no basta: npm usa
 
 ## Despliegue
 
-El backend vive en **Cloud Run (GCP)** y el frontend en **Cloudflare Pages**.
-El estado de la partida está en memoria, así que el backend corre con una sola
-instancia (`--min-instances=1 --max-instances=1`) y afinidad de sesión: los dos
-jugadores deben caer en la misma instancia.
+El backend vive en **Cloud Run (GCP)** y el frontend en un **Worker de
+Cloudflare** (no es Pages). El estado de la partida está en memoria, así que
+el backend corre con una sola instancia (`--min-instances=1 --max-instances=1`)
+y afinidad de sesión: los dos jugadores deben caer en la misma instancia.
+
+Un solo comando despliega todo, en el orden correcto (primero el backend;
+la URL pública del WebSocket se lee de Cloud Run y se incrusta en el bundle
+del frontend), y verifica el resultado:
+
+```bash
+make deploy
+```
+
+Internamente ejecuta `scripts/deploy.sh`: habilita las APIs, asegura el
+permiso de lectura del bucket de fuentes (abajo), redespliega el backend,
+comprueba `/health`, construye con `build:prod` y la URL ya desplegada,
+publica el Worker con `cf deploy dist` y verifica que el bundle **servido**
+contiene la URL del backend. Ojo: redesplegar el backend reinicia la
+instancia y se pierden las salas en curso.
+
+> Si el despliegue manual falla con `403 ... does not have
+> storage.objects.get access` sobre el bucket
+> `run-sources-<proyecto>-<región>`, no es el código: es el permiso de la
+> cuenta de servicio del build sobre ese bucket. El script lo concede de
+> forma idempotente antes de desplegar (ver el comando manual más abajo).
 
 ### Backend → Cloud Run
+
+Esto es lo que hace el script paso a paso; los valores son los del proyecto
+`amarrete` en `us-central1`.
 
 ```bash
 export PATH="$HOME/google-cloud-sdk/bin:$PATH"
 
 # Una sola vez: habilitar APIs y crear el repositorio de imágenes
 gcloud services enable run.googleapis.com artifactregistry.googleapis.com \
-  cloudbuild.googleapis.com --project=amarrete
+  cloudbuild.googleapis.com storage.googleapis.com --project=amarrete
 gcloud artifacts repositories create midway \
   --repository-format=docker --location=us-central1 --project=amarrete
 
-# Desplegar (el build ocurre en la nube, no hace falta Docker local)
+# Una sola vez (el script lo repite de forma idempotente): el build de
+# `--source` sube un zip a run-sources-<proyecto>-<región> y Cloud Build lo
+# lee como la cuenta de servicio del build (la de Compute por defecto en
+# este proyecto). Ese bucket solo traía los bindings legacy del proyecto,
+# así que el build moría con 403 storage.objects.get al leer el zip:
+NUM=$(gcloud projects describe amarrete --format='value(projectNumber)')
+for SA in "${NUM}-compute@developer.gserviceaccount.com" \
+          "${NUM}@cloudbuild.gserviceaccount.com"; do
+  gcloud storage buckets add-iam-policy-binding \
+    gs://run-sources-amarrete-us-central1 \
+    --member="serviceAccount:${SA}" --role=roles/storage.objectAdmin
+done
+
+# Y permiso de push a Artifact Registry, con el mismo par de cuentas: sin
+# esto la imagen se construye pero el paso PUSH del build falla.
+for SA in "${NUM}-compute@developer.gserviceaccount.com" \
+          "${NUM}@cloudbuild.gserviceaccount.com"; do
+  gcloud artifacts repositories add-iam-policy-binding midway \
+    --location=us-central1 --project=amarrete \
+    --member="serviceAccount:${SA}" --role=roles/artifactregistry.writer
+done
+
+# Desplegar (el build ocurre en la nube, no hace falta Docker local).
+# Ojo con las comas: gcloud las usa como separador de --update-env-vars,
+# por eso cada variable va en su propio flag y las listas usan `;`.
 cd apps/server
 gcloud run deploy midway --source . \
   --image=us-central1-docker.pkg.dev/amarrete/midway/midway:v1 \
   --project=amarrete --region=us-central1 \
   --platform=managed --allow-unauthenticated \
-  --min-instances=1 --max-instances=1 --session-affinity --port=8080
+  --min-instances=1 --max-instances=1 --session-affinity \
+  --port=8080 --cpu=1 --memory=512Mi \
+  --update-env-vars "ALLOWED_ORIGINS=https://midway.amarrete.com;http://localhost:5173;http://127.0.0.1:5173" \
+  --update-env-vars "ALLOW_EMPTY_ORIGIN=true" \
+  --update-env-vars "RECONNECT_GRACE_SECONDS=300" \
+  --update-env-vars "MAX_ROOMS=1000" \
+  --update-env-vars "MAX_CONNECTIONS=2100" \
+  --update-env-vars "MAX_CONNECTIONS_PER_IP=20" \
+  --update-env-vars "MESSAGES_PER_SECOND=20" \
+  --update-env-vars "GOMEMLIMIT=400MiB"
 ```
 
 El servicio queda en dos URLs que apuntan al mismo servicio (una es el
@@ -233,7 +290,7 @@ frontend se construye **después** del despliegue del backend, porque la URL del
 WebSocket queda incrustada en el bundle: si cambia el backend, hay que
 reconstruir y redesplegar el frontend.
 
-### Frontend → Cloudflare Pages
+### Frontend → Cloudflare Worker
 
 La URL del WebSocket se embebe en el bundle en tiempo de build, así que el
 frontend se construye **después** de desplegar el backend:
@@ -253,7 +310,8 @@ falla si la URL no es la esperada. **Un `npm run build` a secas sobrescribe
 si se usa, hay que reconstruir con la variable antes de desplegar.
 
 Queda en **https://midway.amarrete.com** (dominio propio en la zona
-`amarrete.com`) y también en `https://midway.amarrete.workers.dev`.
+`amarrete.com`). Con el dominio personalizado adjunto, la URL
+`*.workers.dev` responde 404 por diseño: no es un fallo.
 
 La configuración está en `apps/midway/cloudflare.config.ts`. Ojo: el CLI `cf`
 v1 **no** lee `wrangler.toml`; usa `cloudflare.config.ts`, y el subdominio va en
@@ -282,8 +340,9 @@ versión que usa el CLI). Si el paquete no está instalado, el CLI no puede
 leer el config y el deploy falla con `Cannot find package '@cloudflare/config'`.
 
 ### Notas
-- El backend acepta cualquier `Origin` en el handshake WebSocket, necesario
-  porque el frontend se sirve desde un dominio distinto al del backend.
+- El backend valida el `Origin` del handshake WebSocket contra
+  `ALLOWED_ORIGINS` (ver la tabla de variables más abajo); un origen ajeno
+  recibe 403 antes del upgrade.
 - Cloud Run corta las conexiones WebSocket tras 60 minutos (límite de la
   plataforma); una partida más larga que eso se reconecta.
 - `--min-instances=1` mantiene una instancia encendida, así que el servicio
