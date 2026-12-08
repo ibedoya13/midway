@@ -11,6 +11,7 @@ const h = vi.hoisted(() => {
   const welcomeCallbacks: ((id: string, room: string, key?: string) => void)[] = []
   const errorCallbacks: ((message: string) => void)[] = []
   const closeCallbacks: (() => void)[] = []
+  const leftCallbacks: (() => void)[] = []
   const sent: Record<string, unknown>[] = []
 
   class FakeClient {
@@ -55,6 +56,9 @@ const h = vi.hoisted(() => {
     onClose = vi.fn((cb: () => void) => {
       closeCallbacks.push(cb)
     })
+    onLeft = vi.fn((cb: () => void) => {
+      leftCallbacks.push(cb)
+    })
   }
 
   return {
@@ -63,6 +67,7 @@ const h = vi.hoisted(() => {
     welcomeCallbacks,
     errorCallbacks,
     closeCallbacks,
+    leftCallbacks,
     sent,
   }
 })
@@ -123,12 +128,30 @@ function clickCell(wrapper: ReturnType<typeof mount>, index: number, x: number, 
   canvas.element.dispatchEvent(event)
 }
 
+/** fleetPlaced returns the own board with the whole fleet placed. */
+function fleetPlaced(): Snapshot['own'] {
+  return {
+    width: 10,
+    height: 10,
+    sunkShips: [],
+    shots: [],
+    ships: [
+      { kind: 'carrier', name: 'Portaaviones', size: 5, x: 0, y: 0, orientation: 'horizontal' },
+      { kind: 'battleship', name: 'Acorazado', size: 4, x: 0, y: 1, orientation: 'horizontal' },
+      { kind: 'cruiser', name: 'Crucero', size: 3, x: 0, y: 2, orientation: 'horizontal' },
+      { kind: 'submarine', name: 'Submarino', size: 3, x: 0, y: 3, orientation: 'horizontal' },
+      { kind: 'destroyer', name: 'Destructor', size: 2, x: 0, y: 4, orientation: 'horizontal' },
+    ],
+  }
+}
+
 describe('App', () => {
   beforeEach(() => {
     h.stateCallbacks.length = 0
     h.welcomeCallbacks.length = 0
     h.errorCallbacks.length = 0
     h.closeCallbacks.length = 0
+    h.leftCallbacks.length = 0
     h.sent.length = 0
     // jsdom has no clipboard: each test that needs one defines its own.
     Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined })
@@ -283,6 +306,42 @@ describe('App', () => {
     expect(wrapper.find('[data-room]').exists()).toBe(true)
   })
 
+  it('stays in the lobby when a late state from the old room arrives after leaving', async () => {
+    const wrapper = mountApp()
+    h.welcomeCallbacks.forEach((cb) => cb('p1', '123456'))
+    h.stateCallbacks.forEach((cb) => cb(snapshot({ phase: 'playing', currentTurn: 'p1' })))
+    await flushPromises()
+    expect(wrapper.findAll('canvas')).toHaveLength(2)
+
+    await wrapper.find('[data-leave]').trigger('click')
+    await flushPromises()
+    await wrapper.find('[data-leave-confirm]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-join]').exists()).toBe(true)
+
+    // A broadcast queued before the server processed the leave arrives late:
+    // it must not resurrect the match the player just left.
+    h.stateCallbacks.forEach((cb) => cb(snapshot({ phase: 'playing', currentTurn: 'p1' })))
+    await flushPromises()
+
+    expect(wrapper.find('[data-join]').exists()).toBe(true)
+    expect(wrapper.findAll('canvas')).toHaveLength(0)
+  })
+
+  it('returns to the lobby when the server confirms the leave', async () => {
+    const wrapper = mountApp()
+    h.welcomeCallbacks.forEach((cb) => cb('p1', '123456'))
+    h.stateCallbacks.forEach((cb) => cb(snapshot({ phase: 'playing', currentTurn: 'p1' })))
+    await flushPromises()
+    expect(wrapper.findAll('canvas')).toHaveLength(2)
+
+    h.leftCallbacks.forEach((cb) => cb())
+    await flushPromises()
+
+    expect(wrapper.find('[data-join]').exists()).toBe(true)
+    expect(wrapper.findAll('canvas')).toHaveLength(0)
+  })
+
   it('shows an error message from the server', async () => {
     const wrapper = mountApp()
     h.errorCallbacks.forEach((cb) => cb('no se puede entrar'))
@@ -405,13 +464,13 @@ describe('App', () => {
       await wrapper.find('[data-copy]').trigger('click')
       await wrapper.vm.$nextTick()
 
-      const toast = wrapper.find('[data-copied-toast]')
+      const toast = wrapper.find('[data-toast]')
       expect(toast.exists()).toBe(true)
       expect(toast.text()).toContain('copiado')
 
       vi.advanceTimersByTime(3500)
       await wrapper.vm.$nextTick()
-      expect(wrapper.find('[data-copied-toast]').exists()).toBe(false)
+      expect(wrapper.find('[data-toast]').exists()).toBe(false)
     } finally {
       vi.useRealTimers()
     }
@@ -625,6 +684,62 @@ describe('App', () => {
     await wrapper.find('[data-ready]').trigger('click')
     expect(h.sent).toContainEqual({ type: 'ready' })
   })
+
+  it('shows a waiting toast and Esperando... after ready while the rival is not ready', async () => {
+    const wrapper = mountApp()
+    h.welcomeCallbacks.forEach((cb) => cb('p1', 'room-1'))
+    h.stateCallbacks.forEach((cb) => cb(snapshot({ own: fleetPlaced() })))
+    await flushPromises()
+
+    await wrapper.find('[data-ready]').trigger('click')
+    await flushPromises()
+
+    expect(h.sent).toContainEqual({ type: 'ready' })
+    const toast = wrapper.find('[data-toast]')
+    expect(toast.exists()).toBe(true)
+    expect(toast.text()).toContain('Esperando a tu rival')
+
+    // The server confirms my ready flag: the button enters waiting state.
+    h.stateCallbacks.forEach((cb) =>
+      cb(
+        snapshot({
+          own: fleetPlaced(),
+          players: [
+            { id: 'p1', name: 'Ana', color: '#e94f6d', ready: true },
+            { id: 'p2', name: 'Beto', color: '#4f8ef7', ready: false },
+          ],
+        }),
+      ),
+    )
+    await flushPromises()
+
+    const button = wrapper.find('[data-ready]')
+    expect(button.text()).toContain('Esperando...')
+    expect(button.attributes('disabled')).toBeDefined()
+  })
+
+  it('shows no waiting toast when the rival is already ready', async () => {
+    const wrapper = mountApp()
+    h.welcomeCallbacks.forEach((cb) => cb('p1', 'room-1'))
+    h.stateCallbacks.forEach((cb) =>
+      cb(
+        snapshot({
+          own: fleetPlaced(),
+          players: [
+            { id: 'p1', name: 'Ana', color: '#e94f6d', ready: false },
+            { id: 'p2', name: 'Beto', color: '#4f8ef7', ready: true },
+          ],
+        }),
+      ),
+    )
+    await flushPromises()
+
+    await wrapper.find('[data-ready]').trigger('click')
+    await flushPromises()
+
+    expect(h.sent).toContainEqual({ type: 'ready' })
+    expect(wrapper.find('[data-toast]').exists()).toBe(false)
+  })
 })
 
 describe('audio', () => {
@@ -636,6 +751,7 @@ describe('audio', () => {
     h.welcomeCallbacks.length = 0
     h.errorCallbacks.length = 0
     h.closeCallbacks.length = 0
+    h.leftCallbacks.length = 0
     h.sent.length = 0
     played = []
     vi.spyOn(HTMLMediaElement.prototype, 'play').mockImplementation(function (
@@ -659,6 +775,36 @@ describe('audio', () => {
   it('plays the battle theme when the match starts', async () => {
     mountApp()
     pushState(snapshot({ phase: 'playing' }))
+    await flushPromises()
+
+    expect(played.filter((src) => src.includes('midway-battle-theme.mp3'))).toHaveLength(1)
+  })
+
+  it('plays the battle theme while waiting for the rival once ready', async () => {
+    mountApp()
+    h.welcomeCallbacks.forEach((cb) => cb('p1', 'room-1'))
+    pushState(
+      snapshot({
+        players: [
+          { id: 'p1', name: 'Ana', color: '#e94f6d', ready: true },
+          { id: 'p2', name: 'Beto', color: '#4f8ef7', ready: false },
+        ],
+      }),
+    )
+    await flushPromises()
+
+    expect(played.filter((src) => src.includes('midway-battle-theme.mp3'))).toHaveLength(1)
+
+    // Starting the match does not restart it.
+    pushState(
+      snapshot({
+        phase: 'playing',
+        players: [
+          { id: 'p1', name: 'Ana', color: '#e94f6d', ready: true },
+          { id: 'p2', name: 'Beto', color: '#4f8ef7', ready: true },
+        ],
+      }),
+    )
     await flushPromises()
 
     expect(played.filter((src) => src.includes('midway-battle-theme.mp3'))).toHaveLength(1)

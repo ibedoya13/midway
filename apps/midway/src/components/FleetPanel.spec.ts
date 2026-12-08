@@ -83,4 +83,17 @@ describe('FleetPanel', () => {
     await wrapper.find('[data-ready]').trigger('click')
     expect(wrapper.emitted('ready')).toHaveLength(1)
   })
+
+  it('shows Esperando... disabled and highlighted while waiting for the rival', () => {
+    const wrapper = mountPanel({ canReady: true, waiting: true })
+    const button = wrapper.find('[data-ready]')
+    expect(button.text()).toContain('Esperando...')
+    expect(button.attributes('disabled')).toBeDefined()
+    expect(button.classes()).toContain('fleet__ready--waiting')
+  })
+
+  it('keeps the ¡Listo! label when not waiting', () => {
+    const wrapper = mountPanel({ canReady: true })
+    expect(wrapper.find('[data-ready]').text()).toContain('¡Listo!')
+  })
 })

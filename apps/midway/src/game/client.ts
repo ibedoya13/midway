@@ -21,6 +21,7 @@ type WelcomeListener = (
   resumeToken?: string,
 ) => void
 type CloseListener = () => void
+type LeftListener = () => void
 
 /**
  * GameClient wraps the WebSocket connection with the game protocol.
@@ -52,6 +53,7 @@ export class GameClient {
   private errorListeners: ErrorListener[] = []
   private welcomeListeners: WelcomeListener[] = []
   private closeListeners: CloseListener[] = []
+  private leftListeners: LeftListener[] = []
 
   constructor(url: string, options: GameClientOptions = {}) {
     this.url = url
@@ -207,6 +209,10 @@ export class GameClient {
     this.closeListeners.push(cb)
   }
 
+  onLeft(cb: LeftListener): void {
+    this.leftListeners.push(cb)
+  }
+
   private send(message: ClientMessage): void {
     if (this.socket && this.socket.readyState === WebSocket.OPEN) {
       this.socket.send(JSON.stringify(message))
@@ -261,6 +267,9 @@ export class GameClient {
         break
       case 'error':
         this.errorListeners.forEach((listener) => listener(message.message ?? 'error desconocido'))
+        break
+      case 'left':
+        this.leftListeners.forEach((listener) => listener())
         break
       case 'pong':
         break

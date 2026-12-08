@@ -44,13 +44,16 @@ const error = ref('')
 // not to linger once the problem is gone.
 const ERROR_TIMEOUT_MS = 5000
 let errorTimer: ReturnType<typeof setTimeout> | null = null
-// The floating notice that confirms the invite link was copied.
-const copiedNotice = ref('')
-const COPIED_TIMEOUT_MS = 3000
-let copiedTimer: ReturnType<typeof setTimeout> | null = null
+// The floating toast notice (link copied, waiting for the rival…).
+const toastNotice = ref('')
+const TOAST_TIMEOUT_MS = 3000
+let toastTimer: ReturnType<typeof setTimeout> | null = null
 // True while the leave confirmation modal is open.
 const confirmingLeave = ref(false)
 const leaveCancelRef = ref<HTMLButtonElement | null>(null)
+// True from leaving a room until the next welcome: snapshots from the old
+// room that were already in flight must not resurrect the abandoned match.
+let roomLeft = false
 const orientation = ref<Orientation>('horizontal')
 const selectedKind = ref<ShipKind | null>(null)
 
@@ -85,6 +88,13 @@ const myFleet = computed(() => snapshot.value?.yourFleet ?? [])
 const placedShips = computed(() => ownBoard.value.ships)
 const placedKinds = computed(() => new Set(placedShips.value.map((ship) => ship.kind)))
 const canReady = computed(() => myFleet.value.length > 0 && placedShips.value.length === myFleet.value.length)
+// The ready flags as the server sees them, for me and for the rival.
+const myReady = computed(
+  () => players.value.find((player) => player.id === playerId.value)?.ready ?? false,
+)
+const rivalReady = computed(
+  () => players.value.find((player) => player.id !== playerId.value)?.ready ?? false,
+)
 const isMyTurn = computed(() => snapshot.value?.currentTurn === playerId.value)
 const winnerName = computed(() => {
   const winner = players.value.find((player) => player.id === snapshot.value?.winner)
@@ -100,9 +110,11 @@ const enemyColor = computed(
     players.value.find((player) => player.id !== playerId.value)?.color ?? '#4f8ef7',
 )
 
-// The battle theme plays in a loop while the match is on.
-watch(phase, (value) => {
-  if (value === 'playing') {
+// One watcher for the theme, driven by both inputs at once so they cannot
+// fight: it plays while the match is on, and already while this player is
+// ready and waiting for the rival. startTheme is a no-op while playing.
+watch([phase, myReady], ([value, ready]) => {
+  if (value === 'playing' || (value === 'setup' && ready)) {
     audio.startTheme()
     return
   }
@@ -155,22 +167,23 @@ function clearError(): void {
   }
 }
 
-/** showCopied pops up the copied-link notice for a few seconds. */
-function showCopied(): void {
-  copiedNotice.value = 'Enlace copiado'
-  if (copiedTimer) clearTimeout(copiedTimer)
-  copiedTimer = setTimeout(() => {
-    copiedNotice.value = ''
-    copiedTimer = null
-  }, COPIED_TIMEOUT_MS)
+/** showToast pops a floating notice up for a few seconds. A fresh one
+ * replaces (and retimes) the previous, so notices never stack. */
+function showToast(message: string): void {
+  toastNotice.value = message
+  if (toastTimer) clearTimeout(toastTimer)
+  toastTimer = setTimeout(() => {
+    toastNotice.value = ''
+    toastTimer = null
+  }, TOAST_TIMEOUT_MS)
 }
 
-/** clearCopied hides the copied notice right away. */
-function clearCopied(): void {
-  copiedNotice.value = ''
-  if (copiedTimer) {
-    clearTimeout(copiedTimer)
-    copiedTimer = null
+/** clearToast hides the floating notice right away. */
+function clearToast(): void {
+  toastNotice.value = ''
+  if (toastTimer) {
+    clearTimeout(toastTimer)
+    toastTimer = null
   }
 }
 
@@ -222,14 +235,23 @@ watch(confirmingLeave, async (open) => {
   leaveCancelRef.value?.focus()
 })
 
-/** leaveRoom returns to the lobby. */
-function leaveRoom(): void {
-  clearError()
-  client.leaveRoom()
+/** resetToLobby drops every trace of the current match from the UI. */
+function resetToLobby(): void {
   snapshot.value = null
   playerId.value = ''
   room.value = ''
   selectedKind.value = null
+  keyboardX.value = null
+  keyboardY.value = null
+}
+
+/** leaveRoom returns to the lobby. */
+function leaveRoom(): void {
+  clearError()
+  clearToast()
+  roomLeft = true
+  client.leaveRoom()
+  resetToLobby()
 }
 
 // opponentAway is true when the other player lost the connection.
@@ -280,7 +302,7 @@ async function copyText(text: string): Promise<boolean> {
 async function copyInvite(): Promise<void> {
   if (inviteLink.value && (await copyText(inviteLink.value))) {
     clearError()
-    showCopied()
+    showToast('Enlace copiado')
     return
   }
   showError('No se pudo copiar. Copia el enlace a mano.')
@@ -361,6 +383,10 @@ function removeShip(kind: ShipKind): void {
 
 function ready(): void {
   client.ready()
+  // The match starts when the rival is ready too: say so while waiting.
+  if (!rivalReady.value) {
+    showToast('Esperando a tu rival')
+  }
 }
 
 function restart(): void {
@@ -372,6 +398,7 @@ onMounted(() => {
   // message over the existing connection.
   client.connect()
   client.onWelcome((id, joinedRoom, key) => {
+    roomLeft = false
     playerId.value = id
     reconnecting.value = false
     // The room field carries the six-digit code of the room.
@@ -383,6 +410,9 @@ onMounted(() => {
     }
   })
   client.onState((state) => {
+    // A snapshot from the room just left was already in flight: drop it
+    // instead of resurrecting the abandoned match.
+    if (roomLeft) return
     snapshot.value = state
     // The state arrives 20 times a second: it must not clear the error,
     // or any message would vanish before it can be read.
@@ -394,6 +424,12 @@ onMounted(() => {
     // The client reconnects on its own: the match is kept for a while.
     reconnecting.value = true
   })
+  client.onLeft(() => {
+    // The server sends this after every snapshot queued before the leave,
+    // so resetting here runs last and cannot be undone by a late state.
+    roomLeft = true
+    resetToLobby()
+  })
   window.addEventListener('keydown', onKeydown)
   window.addEventListener('pointerdown', unlockAudio)
   window.addEventListener('keydown', unlockAudio)
@@ -401,7 +437,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   clearError()
-  clearCopied()
+  clearToast()
   window.removeEventListener('keydown', onKeydown)
   window.removeEventListener('pointerdown', unlockAudio)
   window.removeEventListener('keydown', unlockAudio)
@@ -427,8 +463,8 @@ onBeforeUnmount(() => {
 
     <p v-if="error" class="app__error" data-error>{{ error }}</p>
 
-    <p v-if="copiedNotice" class="app__toast" data-copied-toast role="status">
-      {{ copiedNotice }}
+    <p v-if="toastNotice" class="app__toast" data-toast role="status">
+      {{ toastNotice }}
     </p>
 
     <section v-if="!connected" class="app__join" data-join>
@@ -522,6 +558,7 @@ onBeforeUnmount(() => {
             :placed="placedShips"
             :orientation="orientation"
             :can-ready="canReady"
+            :waiting="myReady"
             :selected="selectedKind"
             @update:orientation="orientation = $event"
             @select="selectShip"

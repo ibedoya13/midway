@@ -242,6 +242,19 @@ describe('GameClient', () => {
     expect(onError).toHaveBeenCalledWith('boom')
   })
 
+  it('dispatches left messages to their callbacks', () => {
+    const client = new GameClient('ws://x', {
+      socketFactory: (url) => new FakeSocket(url) as unknown as WebSocket,
+    })
+    const onLeft = vi.fn()
+    client.onLeft(onLeft)
+    client.connect()
+    const socket = FakeSocket.instances[0]
+    socket.open()
+    socket.receive({ type: 'left' })
+    expect(onLeft).toHaveBeenCalledTimes(1)
+  })
+
   it('calls the close callback when the socket closes', () => {
     const client = new GameClient('ws://x', {
       socketFactory: (url) => new FakeSocket(url) as unknown as WebSocket,

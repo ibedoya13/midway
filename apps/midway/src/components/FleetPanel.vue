@@ -8,6 +8,8 @@ const props = defineProps<{
   placed: ShipView[]
   orientation: Orientation
   canReady: boolean
+  /** True once this player is ready and the rival is still placing. */
+  waiting?: boolean
   selected?: ShipKind | null
 }>()
 
@@ -82,11 +84,12 @@ const pending = computed(() => props.fleet.filter((spec) => !placedKinds.value.h
     <button
       type="button"
       class="fleet__ready"
+      :class="{ 'fleet__ready--waiting': waiting }"
       data-ready
-      :disabled="!canReady"
+      :disabled="!canReady || waiting"
       @click="emit('ready')"
     >
-      ¡Listo!
+      {{ waiting ? 'Esperando...' : '¡Listo!' }}
     </button>
   </aside>
 </template>
@@ -189,5 +192,35 @@ const pending = computed(() => props.fleet.filter((spec) => !placedKinds.value.h
   background: #3a4157;
   color: #8b93a7;
   cursor: not-allowed;
+}
+
+/*
+ * Ready but waiting for the rival: not the dull grey of "cannot yet",
+ * but an outlined yellow that pulses in hard steps. The extra class
+ * outranks the plain :disabled rule above.
+ */
+.fleet__ready.fleet__ready--waiting:disabled {
+  background: transparent;
+  color: #ffd447;
+  cursor: wait;
+  animation: fleet-ready-waiting 1s steps(2) infinite;
+}
+
+@keyframes fleet-ready-waiting {
+  0% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.55;
+  }
+  100% {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fleet__ready--waiting {
+    animation: none;
+  }
 }
 </style>
