@@ -231,7 +231,7 @@ describe('App', () => {
     expect(wrapper.find('[data-opponent-away]').exists()).toBe(true)
   })
 
-  it('goes back to the lobby when leaving the room', async () => {
+  it('asks for confirmation before leaving and goes back to the lobby on confirm', async () => {
     const wrapper = mountApp()
     h.welcomeCallbacks.forEach((cb) => cb('p1', '123456'))
     h.stateCallbacks.forEach((cb) => cb(snapshot()))
@@ -240,8 +240,47 @@ describe('App', () => {
     await wrapper.find('[data-leave]').trigger('click')
     await flushPromises()
 
+    // The confirmation comes first: nothing is sent yet.
+    expect(wrapper.find('[data-leave-modal]').exists()).toBe(true)
+    expect(h.sent.filter((m) => m.type === 'leave')).toHaveLength(0)
+    expect(wrapper.find('[data-room]').exists()).toBe(true)
+
+    await wrapper.find('[data-leave-confirm]').trigger('click')
+    await flushPromises()
+
     expect(h.sent).toContainEqual({ type: 'leave' })
     expect(wrapper.find('[data-join]').exists()).toBe(true)
+    expect(wrapper.find('[data-leave-modal]').exists()).toBe(false)
+  })
+
+  it('stays in the room when the leave confirmation is cancelled', async () => {
+    const wrapper = mountApp()
+    h.welcomeCallbacks.forEach((cb) => cb('p1', '123456'))
+    h.stateCallbacks.forEach((cb) => cb(snapshot()))
+    await flushPromises()
+
+    await wrapper.find('[data-leave]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-leave-modal]').exists()).toBe(true)
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+    await flushPromises()
+    expect(wrapper.find('[data-leave-modal]').exists()).toBe(false)
+
+    await wrapper.find('[data-leave]').trigger('click')
+    await flushPromises()
+    await wrapper.find('[data-leave-cancel]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-leave-modal]').exists()).toBe(false)
+
+    await wrapper.find('[data-leave]').trigger('click')
+    await flushPromises()
+    await wrapper.find('.leave-modal__backdrop').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-leave-modal]').exists()).toBe(false)
+
+    expect(h.sent.filter((m) => m.type === 'leave')).toHaveLength(0)
+    expect(wrapper.find('[data-room]').exists()).toBe(true)
   })
 
   it('shows an error message from the server', async () => {
@@ -349,6 +388,33 @@ describe('App', () => {
     expect(writeText.mock.calls[0][0]).toContain(`key=${'a'.repeat(32)}`)
     expect(execCommand).not.toHaveBeenCalled()
     expect(wrapper.find('[data-error]').exists()).toBe(false)
+  })
+
+  it('shows a copied notice after copying and hides it after a few seconds', async () => {
+    vi.useFakeTimers()
+    try {
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: { writeText: vi.fn().mockResolvedValue(undefined) },
+      })
+      const wrapper = mountApp()
+      h.welcomeCallbacks.forEach((cb) => cb('p1', '123456', 'a'.repeat(32)))
+      h.stateCallbacks.forEach((cb) => cb(snapshot()))
+      await wrapper.vm.$nextTick()
+
+      await wrapper.find('[data-copy]').trigger('click')
+      await wrapper.vm.$nextTick()
+
+      const toast = wrapper.find('[data-copied-toast]')
+      expect(toast.exists()).toBe(true)
+      expect(toast.text()).toContain('copiado')
+
+      vi.advanceTimersByTime(3500)
+      await wrapper.vm.$nextTick()
+      expect(wrapper.find('[data-copied-toast]').exists()).toBe(false)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('renders both boards and the fleet panel during setup', async () => {

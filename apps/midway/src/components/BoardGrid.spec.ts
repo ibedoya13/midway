@@ -102,4 +102,166 @@ describe('BoardGrid', () => {
     })
     expect(fillRect.mock.calls.length).toBeGreaterThan(before)
   })
+
+  it('shows an impact explosion at the newest hit shot and removes it after the animation', async () => {
+    vi.useFakeTimers()
+    try {
+      stubCanvas()
+      const wrapper = mount(BoardGrid, {
+        props: { board, showShips: false, interactive: false },
+      })
+      expect(wrapper.find('[data-shot-effect]').exists()).toBe(false)
+
+      await wrapper.setProps({
+        board: { ...board, shots: [{ x: 2, y: 3, result: 'hit' }] },
+      })
+
+      const effect = wrapper.find('[data-shot-effect="hit"]')
+      expect(effect.exists()).toBe(true)
+      // The explosion sits over cell (2, 3), past the coordinate gutter.
+      // The canvas is not attached, so the scale factor is 1.
+      expect(effect.attributes('style')).toContain(`left: ${GUTTER + 2 * TILE_SIZE}px`)
+      expect(effect.attributes('style')).toContain(`top: ${GUTTER + 3 * TILE_SIZE}px`)
+
+      vi.advanceTimersByTime(800)
+      await wrapper.vm.$nextTick()
+      expect(wrapper.find('[data-shot-effect]').exists()).toBe(false)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('sinks the ship when the newest shot sinks it', async () => {
+    vi.useFakeTimers()
+    try {
+      stubCanvas()
+      const wrapper = mount(BoardGrid, {
+        props: { board, showShips: false, interactive: false },
+      })
+
+      await wrapper.setProps({
+        board: {
+          ...board,
+          sunkShips: [
+            { kind: 'submarine', name: 'Submarino', size: 3, x: 2, y: 3, orientation: 'horizontal' },
+          ],
+          shots: [{ x: 4, y: 3, result: 'sunk' }],
+        },
+      })
+
+      expect(wrapper.find('[data-shot-effect="sunk"]').exists()).toBe(true)
+      const ship = wrapper.find('[data-sinking-ship]')
+      expect(ship.exists()).toBe(true)
+      expect(ship.attributes('style')).toContain(`left: ${GUTTER + 2 * TILE_SIZE}px`)
+      expect(ship.attributes('style')).toContain(`top: ${GUTTER + 3 * TILE_SIZE}px`)
+      expect(ship.findAll('.sinking-ship__cell')).toHaveLength(3)
+
+      vi.advanceTimersByTime(1700)
+      await wrapper.vm.$nextTick()
+      expect(wrapper.find('[data-shot-effect]').exists()).toBe(false)
+      expect(wrapper.find('[data-sinking-ship]').exists()).toBe(false)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('sinks a vertical ship along its column', async () => {
+    vi.useFakeTimers()
+    try {
+      stubCanvas()
+      const wrapper = mount(BoardGrid, {
+        props: { board, showShips: false, interactive: false },
+      })
+
+      await wrapper.setProps({
+        board: {
+          ...board,
+          sunkShips: [
+            { kind: 'destroyer', name: 'Destructor', size: 2, x: 5, y: 1, orientation: 'vertical' },
+          ],
+          shots: [{ x: 5, y: 2, result: 'sunk' }],
+        },
+      })
+
+      const ship = wrapper.find('[data-sinking-ship]')
+      expect(ship.exists()).toBe(true)
+      expect(ship.classes()).toContain('sinking-ship--vertical')
+      expect(ship.findAll('.sinking-ship__cell')).toHaveLength(2)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('shows no effect for a water shot', async () => {
+    stubCanvas()
+    const wrapper = mount(BoardGrid, {
+      props: { board, showShips: false, interactive: false },
+    })
+    await wrapper.setProps({
+      board: { ...board, shots: [{ x: 1, y: 1, result: 'water' }] },
+    })
+    expect(wrapper.find('[data-shot-effect]').exists()).toBe(false)
+  })
+
+  it('does not replay an effect for shots that were already there on mount', () => {
+    stubCanvas()
+    const wrapper = mount(BoardGrid, {
+      props: {
+        board: { ...board, shots: [{ x: 2, y: 3, result: 'hit' }] },
+        showShips: false,
+        interactive: false,
+      },
+    })
+    expect(wrapper.find('[data-shot-effect]').exists()).toBe(false)
+  })
+
+  it('restarts the effect element for a new shot instead of reusing the running one', async () => {
+    stubCanvas()
+    const wrapper = mount(BoardGrid, {
+      props: { board, showShips: false, interactive: false },
+    })
+    await wrapper.setProps({
+      board: { ...board, shots: [{ x: 2, y: 3, result: 'hit' }] },
+    })
+    const first = wrapper.find('.shot-effect__core').element
+
+    // A second shot lands while the first animation is still on screen:
+    // it must mount a fresh element, or the CSS animation never restarts
+    // and the new explosion is born finished.
+    await wrapper.setProps({
+      board: {
+        ...board,
+        shots: [
+          { x: 2, y: 3, result: 'hit' },
+          { x: 5, y: 3, result: 'hit' },
+        ],
+      },
+    })
+    const second = wrapper.find('.shot-effect__core').element
+    expect(second).not.toBe(first)
+  })
+
+  it('does not retrigger when the same shots arrive again', async () => {
+    vi.useFakeTimers()
+    try {
+      stubCanvas()
+      const wrapper = mount(BoardGrid, {
+        props: { board, showShips: false, interactive: false },
+      })
+      await wrapper.setProps({
+        board: { ...board, shots: [{ x: 2, y: 3, result: 'hit' }] },
+      })
+      expect(wrapper.find('[data-shot-effect="hit"]').exists()).toBe(true)
+
+      vi.advanceTimersByTime(800)
+      await wrapper.vm.$nextTick()
+      // The next snapshots carry the same shots: no second explosion.
+      await wrapper.setProps({
+        board: { ...board, shots: [{ x: 2, y: 3, result: 'hit' }] },
+      })
+      expect(wrapper.find('[data-shot-effect]').exists()).toBe(false)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })

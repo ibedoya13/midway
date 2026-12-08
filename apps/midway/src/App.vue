@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 import BoardGrid from './components/BoardGrid.vue'
 import FleetPanel from './components/FleetPanel.vue'
@@ -44,6 +44,13 @@ const error = ref('')
 // not to linger once the problem is gone.
 const ERROR_TIMEOUT_MS = 5000
 let errorTimer: ReturnType<typeof setTimeout> | null = null
+// The floating notice that confirms the invite link was copied.
+const copiedNotice = ref('')
+const COPIED_TIMEOUT_MS = 3000
+let copiedTimer: ReturnType<typeof setTimeout> | null = null
+// True while the leave confirmation modal is open.
+const confirmingLeave = ref(false)
+const leaveCancelRef = ref<HTMLButtonElement | null>(null)
 const orientation = ref<Orientation>('horizontal')
 const selectedKind = ref<ShipKind | null>(null)
 
@@ -148,6 +155,25 @@ function clearError(): void {
   }
 }
 
+/** showCopied pops up the copied-link notice for a few seconds. */
+function showCopied(): void {
+  copiedNotice.value = 'Enlace copiado'
+  if (copiedTimer) clearTimeout(copiedTimer)
+  copiedTimer = setTimeout(() => {
+    copiedNotice.value = ''
+    copiedTimer = null
+  }, COPIED_TIMEOUT_MS)
+}
+
+/** clearCopied hides the copied notice right away. */
+function clearCopied(): void {
+  copiedNotice.value = ''
+  if (copiedTimer) {
+    clearTimeout(copiedTimer)
+    copiedTimer = null
+  }
+}
+
 /** createRoom asks the server for a new room. */
 function createRoom(): void {
   clearError()
@@ -172,6 +198,29 @@ function joinRoom(): void {
   roomKey.value = key
   client.joinRoom(playerName.value.trim() || undefined, code, key)
 }
+
+/** requestLeave opens the confirmation modal instead of leaving at once. */
+function requestLeave(): void {
+  confirmingLeave.value = true
+}
+
+/** cancelLeave closes the confirmation modal and stays in the room. */
+function cancelLeave(): void {
+  confirmingLeave.value = false
+}
+
+/** confirmLeave leaves the room for good. */
+function confirmLeave(): void {
+  confirmingLeave.value = false
+  leaveRoom()
+}
+
+// Focus the safe choice as soon as the modal opens.
+watch(confirmingLeave, async (open) => {
+  if (!open) return
+  await nextTick()
+  leaveCancelRef.value?.focus()
+})
 
 /** leaveRoom returns to the lobby. */
 function leaveRoom(): void {
@@ -231,6 +280,7 @@ async function copyText(text: string): Promise<boolean> {
 async function copyInvite(): Promise<void> {
   if (inviteLink.value && (await copyText(inviteLink.value))) {
     clearError()
+    showCopied()
     return
   }
   showError('No se pudo copiar. Copia el enlace a mano.')
@@ -268,6 +318,12 @@ function onEnemyClick(x: number, y: number): void {
 }
 
 function onKeydown(event: KeyboardEvent): void {
+  if (event.key === 'Escape' && confirmingLeave.value) {
+    cancelLeave()
+    return
+  }
+  // While the modal is open the board stays untouched.
+  if (confirmingLeave.value) return
   if (!connected.value) return
   const key = event.key.toLowerCase()
 
@@ -345,6 +401,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   clearError()
+  clearCopied()
   window.removeEventListener('keydown', onKeydown)
   window.removeEventListener('pointerdown', unlockAudio)
   window.removeEventListener('keydown', unlockAudio)
@@ -370,19 +427,22 @@ onBeforeUnmount(() => {
 
     <p v-if="error" class="app__error" data-error>{{ error }}</p>
 
+    <p v-if="copiedNotice" class="app__toast" data-copied-toast role="status">
+      {{ copiedNotice }}
+    </p>
+
     <section v-if="!connected" class="app__join" data-join>
       <h2 class="app__join-title">Entra a la partida</h2>
 
-      <input
-        v-model="playerName"
-        class="app__input"
-        type="text"
-        placeholder="Tu nombre"
-        maxlength="16"
-        data-name
-      />
-
       <form class="app__join-form" @submit.prevent="createRoom">
+        <input
+          v-model="playerName"
+          class="app__input app__input--name"
+          type="text"
+          placeholder="Tu nombre"
+          maxlength="16"
+          data-name
+        />
         <button class="app__button" type="submit" data-create>Crear sala</button>
       </form>
 
@@ -428,7 +488,7 @@ onBeforeUnmount(() => {
         <button class="app__button app__button--ghost" type="button" data-copy @click="copyInvite">
           Copiar enlace
         </button>
-        <button class="app__button app__button--ghost" type="button" data-leave @click="leaveRoom">
+        <button class="app__button app__button--ghost" type="button" data-leave @click="requestLeave">
           Salir
         </button>
       </div>
@@ -483,7 +543,7 @@ onBeforeUnmount(() => {
         <button class="app__button app__button--ghost" type="button" data-copy @click="copyInvite">
           Copiar enlace
         </button>
-        <button class="app__button app__button--ghost" type="button" data-leave @click="leaveRoom">
+        <button class="app__button app__button--ghost" type="button" data-leave @click="requestLeave">
           Salir
         </button>
       </div>
@@ -557,6 +617,40 @@ onBeforeUnmount(() => {
         Reiniciar
       </button>
     </section>
+
+    <div
+      v-if="confirmingLeave"
+      class="leave-modal"
+      data-leave-modal
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="leave-modal-title"
+    >
+      <div class="leave-modal__backdrop" @click="cancelLeave" />
+      <div class="leave-modal__panel">
+        <h2 id="leave-modal-title" class="leave-modal__title">¿Salir de la sala?</h2>
+        <p class="leave-modal__text">Perderás tu lugar en la partida.</p>
+        <div class="leave-modal__actions">
+          <button
+            ref="leaveCancelRef"
+            class="app__button app__button--ghost"
+            type="button"
+            data-leave-cancel
+            @click="cancelLeave"
+          >
+            Cancelar
+          </button>
+          <button
+            class="app__button app__button--danger"
+            type="button"
+            data-leave-confirm
+            @click="confirmLeave"
+          >
+            Salir
+          </button>
+        </div>
+      </div>
+    </div>
   </main>
 </template>
 
@@ -609,8 +703,45 @@ onBeforeUnmount(() => {
   text-align: center;
 }
 
+/* Floating confirmation that the invite link reached the clipboard. */
+.app__toast {
+  position: fixed;
+  left: 50%;
+  bottom: 1.5rem;
+  transform: translateX(-50%);
+  z-index: 30;
+  margin: 0;
+  padding: 0.5rem 0.75rem;
+  border: 2px solid #0c0e14;
+  background: #2a2f3d;
+  color: #ffd447;
+  font-size: 0.85rem;
+  font-weight: 700;
+  text-align: center;
+  pointer-events: none;
+  animation: app-toast-in 0.18s steps(2) both;
+}
+
+@keyframes app-toast-in {
+  from {
+    transform: translateX(-50%) translateY(8px);
+    opacity: 0;
+  }
+  to {
+    transform: translateX(-50%) translateY(0);
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .app__toast {
+    animation: none;
+  }
+}
+
 .app__join {
   align-self: center;
+  max-width: 100%;
   display: flex;
   flex-direction: column;
   gap: 0.75rem;
@@ -633,6 +764,11 @@ onBeforeUnmount(() => {
   justify-content: center;
 }
 
+/* On narrow screens the inputs shrink instead of overflowing the panel. */
+.app__join-form .app__input {
+  min-width: 0;
+}
+
 /* The room code and its key sit together, centred. */
 .app__join-form--join {
   justify-content: center;
@@ -645,6 +781,12 @@ onBeforeUnmount(() => {
   text-align: center;
 }
 
+/* The name sits next to the create button, sized for its 16-char cap. */
+.app__input--name {
+  width: 18ch;
+  min-width: 0;
+}
+
 .app__input--code {
   width: 11ch;
   text-align: center;
@@ -655,6 +797,75 @@ onBeforeUnmount(() => {
 .app__button--ghost {
   background: transparent;
   color: var(--foreground, #e6e9f2);
+}
+
+/* Double class: the base .app__button rule comes later in this file and
+ * would otherwise win over the modifier at equal specificity. */
+.app__button.app__button--danger {
+  background: #e94f6d;
+}
+
+/* Leave confirmation: dimmed backdrop with a hard-edged panel on top. */
+.leave-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1rem;
+}
+
+.leave-modal__backdrop {
+  position: absolute;
+  inset: 0;
+  background: rgba(8, 10, 16, 0.72);
+}
+
+.leave-modal__panel {
+  position: relative;
+  width: min(22rem, 100%);
+  padding: 1.25rem;
+  border: 2px solid #0c0e14;
+  background: #202533;
+  box-shadow: 6px 6px 0 #0c0e14;
+  text-align: center;
+  animation: leave-modal-in 0.18s steps(2) both;
+}
+
+@keyframes leave-modal-in {
+  from {
+    transform: translateY(8px);
+    opacity: 0;
+  }
+  to {
+    transform: translateY(0);
+    opacity: 1;
+  }
+}
+
+.leave-modal__title {
+  margin: 0 0 0.5rem;
+  font-size: 1.05rem;
+  color: #ffd447;
+}
+
+.leave-modal__text {
+  margin: 0 0 1rem;
+  color: #8b93a7;
+  font-size: 0.85rem;
+}
+
+.leave-modal__actions {
+  display: flex;
+  gap: 0.5rem;
+  justify-content: center;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .leave-modal__panel {
+    animation: none;
+  }
 }
 
 .app__room {
